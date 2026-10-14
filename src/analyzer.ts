@@ -469,8 +469,8 @@ function buildUrgentDigest(
     for (const a of stuck) {
       const gapStr = a.report_gap_days !== null ? `${a.report_gap_days}日` : "発言が1件もなし";
       const lastStr = a.last_student_message_at ? `最終 ${jstShort(a.last_student_message_at)}・` : "";
-      const noGroup = a.has_teacher_group ? "" : "・講師グループ未紐付けで催促を送れていません";
-      lines.push(`・${a.name}さん（${gapStr}・${lastStr}担当 ${a.teacher_name ?? "未設定"}${noGroup}）`);
+      const noGroup = a.has_teacher_group ? "" : " ※講師グループ未紐付けで催促を送れていません";
+      lines.push(`・${a.name}さん（${gapStr}・${lastStr}担当 ${a.teacher_name ?? "未設定"}）${noGroup}`);
     }
     sections.push(lines);
   }
@@ -480,9 +480,9 @@ function buildUrgentDigest(
   for (const a of analyses) {
     for (const u of a.unanswered) {
       if (u.direction !== "student_to_staff" || unansweredKind(u) !== "question") continue;
-      const noGroup = a.has_teacher_group ? "" : "・講師グループ未紐付けで依頼を送れていません";
+      const noGroup = a.has_teacher_group ? "" : " ※講師グループ未紐付けで依頼を送れていません";
       openQuestions.push(
-        `・${a.name}さん: ${u.asked_at} ${u.asked_by}「${u.question}」（担当 ${a.teacher_name ?? "未設定"}${noGroup}）`
+        `・${a.name}さん: ${u.asked_at} ${u.asked_by}「${u.question}」（担当 ${a.teacher_name ?? "未設定"}）${noGroup}`
       );
     }
   }
