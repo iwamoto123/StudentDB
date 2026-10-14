@@ -3,7 +3,7 @@
  *
  * - F2-1 日報チェック: SQLで生徒側の最終発言日を判定（体験中2日 / 塾生3日で検出）
  * - F2-2 未回答検出: 直近24時間の会話をClaudeが読み、未回答の質問（双方向）と日報への未返信を検出
- * - F2-3 全体ダイジェスト: Slackへ全生徒サマリを送信
+ * - F2-3 Slack通知: 緊急のものだけを送る（なければ送らない）
  * - F2-4 週次報告チェック: 月曜朝のみ、講師グループの【生徒名】投稿を照合
  * - F2-5 個別指導後の共有チェック: 指導リンク（Zoom/Google Meet）の投稿を「実施」とみなし、
  *        実施後に講師側から全体グループへの共有投稿があるかを確認する
@@ -19,6 +19,7 @@ import {
   reportGapThreshold,
   jstDayDiff,
   skipsDailyReport,
+  skipsReportReply,
   skipProgressReason,
   skipsAllMonitoring,
   LESSON_LOOKBACK_DAYS,
@@ -35,6 +36,10 @@ const UNANSWERED_SWEEP_WINDOW_HOURS = 24;
 const STUDENT_QUESTION_STALE_HOURS = 12;
 // 日報に講師・スタッフが返していないとみなす時間（時）
 const DAILY_REPORT_STALE_HOURS = 14;
+// 日報停止をSlackへ上げるまでの猶予（日）。しきい値 + この日数で「催促しても動いていない」とみなす
+const ESCALATE_EXTRA_DAYS = 2;
+// 未回答の自動検出が落ちているとみなす人数
+const AI_DOWN_THRESHOLD = 3;
 
 export interface UnansweredItem {
   direction: "student_to_staff" | "staff_to_student";
@@ -60,6 +65,8 @@ export interface StudentAnalysis {
   /** 指導後の共有投稿があるか。null = 判定対象外（リンクなし or 実施直後で共有待ち or 日報監視なし） */
   lesson_share_ok: boolean | null;
   skip_progress: boolean;
+  /** 講師グループが紐付いているか。falseなら自動の催促が誰にも届かない */
+  has_teacher_group: boolean;
   notes: string[];
 }
 
@@ -70,7 +77,8 @@ export interface AnalysisResult {
   students: StudentAnalysis[];
   weekly_report_missing: { student: string; teacher: string | null }[];
   sent_alerts: { student: string; kind: string; to_group: string; ok: boolean; reason?: string }[];
-  digest_text: string;
+  /** 緊急のものだけのダイジェスト。緊急がなければ null（Slackへ送らない） */
+  digest_text: string | null;
   slack: { ok: boolean; reason?: string } | null;
 }
 
@@ -129,9 +137,9 @@ export async function runAnalysis(
     }
   }
 
-  // ---- 全体ダイジェスト（Slack） ----
-  const digestText = buildDigest(analyses, weeklyMissing, sentAlerts, now, opts.weekly);
-  const slack = opts.notify ? await sendSlack(env, digestText) : null;
+  // ---- 緊急のものだけSlackへ。何もなければ送らない ----
+  const digestText = buildUrgentDigest(analyses, weeklyMissing, sentAlerts, now, opts.weekly);
+  const slack = opts.notify && digestText ? await sendSlack(env, digestText) : null;
 
   return {
     ran_at: now.toISOString(),
@@ -179,7 +187,7 @@ export async function runUnansweredSweep(
     ).results;
     if (recent.length === 0) continue;
 
-    const detected = normalizeUnanswered(await detectUnanswered(env, s, recent, now), skipsDailyReport(s), now);
+    const detected = normalizeUnanswered(await detectUnanswered(env, s, recent, now), skipsReportReply(s), now);
     const byTeacher = detected.filter((u) => u.direction === "student_to_staff" && unansweredKind(u) === "question");
     const unansweredReports = detected.filter((u) => unansweredKind(u) === "daily_report");
     if (byTeacher.length === 0 && unansweredReports.length === 0) continue;
@@ -213,6 +221,7 @@ async function analyzeStudent(env: Env, s: StudentRow, now: Date): Promise<Stude
     last_lesson_link_at: null,
     lesson_share_ok: null,
     skip_progress: skipsDailyReport(s),
+    has_teacher_group: s.teacher_group_id !== null && s.teacher_group_id !== "",
     notes: [],
   };
 
@@ -262,7 +271,7 @@ async function analyzeStudent(env: Env, s: StudentRow, now: Date): Promise<Stude
       a.notes.push("AI分析なし（APIキー未設定またはエラー）");
     } else {
       a.ai_analyzed = true;
-      a.unanswered = normalizeUnanswered(detected, skipsDailyReport(s), now);
+      a.unanswered = normalizeUnanswered(detected, skipsReportReply(s), now);
     }
   }
 
@@ -410,7 +419,8 @@ async function notifyOnce(
 ): Promise<void> {
   const recent = await env.DB.prepare(
     `SELECT 1 FROM alerts
-     WHERE student_id = ? AND kind = ? AND created_at >= datetime('now', ?)
+     WHERE student_id = ? AND kind = ? AND notified_group_id IS NOT NULL
+       AND created_at >= datetime('now', ?)
      LIMIT 1`
   ).bind(student.id, kind, `-${cooldownHours} hours`).first();
   if (recent) return;
@@ -431,80 +441,87 @@ async function notifyOnce(
 
 // ---------- ダイジェスト生成 ----------
 
-function buildDigest(
+/**
+ * 緊急のものだけを1本にまとめる。何もなければ null を返し、Slackには送らない。
+ *
+ * 載せるのは、放っておくと手遅れになり、かつ岩本・酒井が動かないと解決しないものだけ。
+ * 日報停止・未回答は講師グループへ自動で催促が飛ぶので、催促しても動いていない段階まで待つ。
+ * 全体の一覧（順調な生徒・個別指導後の共有・指導リンク）はダッシュボードで見る。
+ */
+function buildUrgentDigest(
   analyses: StudentAnalysis[],
   weeklyMissing: { student: string; teacher: string | null }[],
   sentAlerts: AnalysisResult["sent_alerts"],
   now: Date,
   weekly: boolean
-): string {
-  const stalled = analyses.filter((a) => a.report_stalled);
-  const withQuestions = analyses.filter((a) => a.unanswered.some((u) => unansweredKind(u) === "question"));
-  const withUnansweredReports = analyses.filter((a) => a.unanswered.some((u) => unansweredKind(u) === "daily_report"));
-  const noShare = analyses.filter((a) => !a.skip_progress && a.lesson_share_ok === false);
-  const noLessonLink = analyses.filter((a) => !a.skip_progress && a.last_lesson_link_at === null);
-  const ok = analyses.filter((a) => !a.report_stalled && a.unanswered.length === 0);
+): string | null {
+  const sections: string[][] = [];
 
-  const L: string[] = [];
-  L.push(`LINE進捗ダイジェスト ${jstShort(now.toISOString(), true)}`);
-  L.push(`対象${analyses.length}名: 順調${ok.length} / 日報停止${stalled.length} / 未回答の質問${withQuestions.length} / 日報未返信${withUnansweredReports.length}`);
-
-  L.push("");
-  L.push("■ 日報停止");
-  if (stalled.length === 0) L.push("・なし");
-  for (const a of stalled) {
-    const lastStr = a.last_student_message_at ? `最終 ${jstShort(a.last_student_message_at)}` : "生徒側の発言なし";
-    const gapStr = a.report_gap_days !== null ? `${a.report_gap_days}日` : "-";
-    const alerted = sentAlerts.some((x) => x.student === a.name && x.kind === "no_report" && x.ok);
-    L.push(`・${a.name}さん（${gapStr}・${lastStr}・担当 ${a.teacher_name ?? "未設定"}）${alerted ? "→ 講師グループへ依頼済み" : ""}`);
+  // 1. 催促後も日報が止まったまま（しきい値 + ESCALATE_EXTRA_DAYS 日以上）
+  const stuck = analyses.filter(
+    (a) =>
+      a.report_stalled &&
+      (a.report_gap_days === null ||
+        a.report_gap_days >= reportGapThreshold(a.status) + ESCALATE_EXTRA_DAYS)
+  );
+  if (stuck.length > 0) {
+    const lines = ["■ 日報が止まったままです（講師グループへの催促後も動いていません）"];
+    for (const a of stuck) {
+      const gapStr = a.report_gap_days !== null ? `${a.report_gap_days}日` : "発言が1件もなし";
+      const lastStr = a.last_student_message_at ? `最終 ${jstShort(a.last_student_message_at)}・` : "";
+      const noGroup = a.has_teacher_group ? "" : "・講師グループ未紐付けで催促を送れていません";
+      lines.push(`・${a.name}さん（${gapStr}・${lastStr}担当 ${a.teacher_name ?? "未設定"}${noGroup}）`);
+    }
+    sections.push(lines);
   }
 
-  L.push("");
-  L.push("■ 未回答の質問");
-  if (withQuestions.length === 0) L.push("・なし");
-  for (const a of withQuestions) {
-    for (const u of a.unanswered.filter((x) => unansweredKind(x) === "question")) {
-      const dir = u.direction === "student_to_staff" ? "講師側が未回答" : "生徒側が未返信";
-      L.push(`・${a.name}さん: ${u.asked_at} ${u.asked_by}「${u.question}」（${dir}）`);
+  // 2. 生徒・保護者の質問に講師・スタッフが答えていない（外部への対応漏れ）
+  const openQuestions: string[] = [];
+  for (const a of analyses) {
+    for (const u of a.unanswered) {
+      if (u.direction !== "student_to_staff" || unansweredKind(u) !== "question") continue;
+      const noGroup = a.has_teacher_group ? "" : "・講師グループ未紐付けで依頼を送れていません";
+      openQuestions.push(
+        `・${a.name}さん: ${u.asked_at} ${u.asked_by}「${u.question}」（担当 ${a.teacher_name ?? "未設定"}${noGroup}）`
+      );
     }
   }
-
-  L.push("");
-  L.push("■ 日報への未返信");
-  if (withUnansweredReports.length === 0) L.push("・なし");
-  for (const a of withUnansweredReports) {
-    for (const u of a.unanswered.filter((x) => unansweredKind(x) === "daily_report")) {
-      const alerted = sentAlerts.some((x) => x.student === a.name && x.kind === "unanswered_report" && x.ok);
-      L.push(`・${a.name}さん: ${u.asked_at} ${u.asked_by}「${u.question}」（担当 ${a.teacher_name ?? "未設定"}）${alerted ? "→ 講師グループへ依頼済み" : ""}`);
-    }
+  if (openQuestions.length > 0) {
+    sections.push(["■ 生徒・保護者の質問が未回答です", ...openQuestions]);
   }
 
-  L.push("");
-  L.push("■ 個別指導後の共有なし（実施から2日以上、グループへの報告が見当たらない）");
-  if (noShare.length === 0) L.push("・なし");
-  for (const a of noShare) {
-    L.push(`・${a.name}さん（${jstShort(a.last_lesson_link_at!)}実施分・担当 ${a.teacher_name ?? "未設定"}）`);
+  // 3. 講師グループへの通知そのものが失敗した（催促が誰にも届いていない）
+  const failed = sentAlerts.filter((x) => !x.ok);
+  if (failed.length > 0) {
+    const lines = ["■ 講師グループへの通知が送れませんでした"];
+    for (const f of failed) lines.push(`・${f.student}さん（${f.kind}）: ${f.reason ?? "理由不明"}`);
+    sections.push(lines);
   }
 
-  L.push("");
-  L.push(`■ 個別指導リンク未検出（直近${LESSON_LOOKBACK_DAYS}日）`);
-  if (noLessonLink.length === 0) L.push("・なし");
-  for (const a of noLessonLink) L.push(`・${a.name}さん（担当 ${a.teacher_name ?? "未設定"}）`);
+  // 4. AI分析が落ちている（監視そのものが止まっている）
+  const aiDown = analyses.filter((a) => a.notes.some((n) => n.startsWith("AI分析なし")));
+  if (aiDown.length >= AI_DOWN_THRESHOLD) {
+    sections.push([
+      `■ 未回答の自動検出が動いていません（${aiDown.length}名分。APIキーかAPIエラーを確認してください）`,
+    ]);
+  }
 
-  if (weekly) {
+  // 5. 講師の週次報告 未提出（月曜の朝だけ。催促する相手の一覧）
+  if (weekly && weeklyMissing.length > 0) {
+    const lines = ["■ 講師の週次報告 未提出（前週分）"];
+    for (const w of weeklyMissing) lines.push(`・${w.teacher ?? "担当未設定"}先生（${w.student}さん分）`);
+    sections.push(lines);
+  }
+
+  if (sections.length === 0) return null;
+
+  const L: string[] = [`【要対応】LINE進捗 ${jstShort(now.toISOString(), true)}`];
+  for (const s of sections) {
     L.push("");
-    L.push("■ 講師週次報告 未提出（前週分）");
-    if (weeklyMissing.length === 0) L.push("・なし");
-    for (const w of weeklyMissing) L.push(`・${w.teacher ?? "担当未設定"}先生（${w.student}さん分）`);
+    L.push(...s);
   }
-
-  const notAnalyzed = analyses.filter((a) => a.notes.length > 0);
-  if (notAnalyzed.length > 0) {
-    L.push("");
-    L.push("■ 備考");
-    for (const a of notAnalyzed) L.push(`・${a.name}さん: ${a.notes.join(" / ")}`);
-  }
-
+  L.push("");
+  L.push("全体の一覧: https://line-monitor.iwamototake2155.workers.dev/dashboard");
   return L.join("\n");
 }
 
