@@ -81,13 +81,15 @@ export default {
     // 担当講師や在籍状況の正本はNotion。分析の前に流し込んでから判定する
     ctx.waitUntil(
       (async () => {
-        if (isMorning) {
-          try {
-            const sync = await syncStudentsFromNotion(env);
-            console.log(`notion sync: updated=${sync.updated.length} unmatched=${sync.unmatched_in_notion.length}`);
-          } catch (e) {
-            console.error("notion sync failed", e);
-          }
+        try {
+          const sync = await syncStudentsFromNotion(env);
+          console.log(
+            `notion sync: updated=${sync.updated.length} created=${sync.created.length} ` +
+              `group_written=${sync.group_id_written.length} group_linked=${sync.group_linked_in_d1.length} ` +
+              `group_missing=${sync.unmatched_in_notion.length}`
+          );
+        } catch (e) {
+          console.error("notion sync failed", e);
         }
         const r = await runAnalysis(env, { notify, weekly });
         console.log(`analysis done: alerts=${r.sent_alerts.length} slack=${r.slack?.ok}`);
@@ -255,9 +257,19 @@ async function lineApi<T>(env: Env, path: string): Promise<T | null> {
 
 // ---------- 管理API（グループ種別の設定・テスト送信） ----------
 
+// 閲覧専用トークン（READ_TOKEN）で通すのはGETのこの3つだけ。
+// 社員に配るのはこのトークンで、送信・削除・インポート・設定変更は通らない。
+const READ_ONLY_PATHS = new Set(["/admin/groups", "/admin/students", "/admin/messages"]);
+
 async function handleAdmin(request: Request, env: Env, url: URL): Promise<Response> {
   const auth = request.headers.get("authorization");
-  if (!env.ADMIN_TOKEN || auth !== `Bearer ${env.ADMIN_TOKEN}`) {
+  const isAdmin = !!env.ADMIN_TOKEN && auth === `Bearer ${env.ADMIN_TOKEN}`;
+  const isReader =
+    !!env.READ_TOKEN &&
+    auth === `Bearer ${env.READ_TOKEN}` &&
+    request.method === "GET" &&
+    READ_ONLY_PATHS.has(url.pathname);
+  if (!isAdmin && !isReader) {
     return json({ error: "unauthorized" }, 401);
   }
 
@@ -268,13 +280,39 @@ async function handleAdmin(request: Request, env: Env, url: URL): Promise<Respon
     return json(rows.results);
   }
 
+  // メッセージの取得。sent_at はUTCのISO文字列なので since / until も同じ形で渡す
   if (request.method === "GET" && url.pathname === "/admin/messages") {
     const groupId = url.searchParams.get("group_id");
-    const limit = Math.min(Number(url.searchParams.get("limit") ?? 50), 500);
-    const stmt = groupId
-      ? env.DB.prepare(`SELECT * FROM messages WHERE group_id = ? ORDER BY sent_at DESC LIMIT ?`).bind(groupId, limit)
-      : env.DB.prepare(`SELECT * FROM messages ORDER BY sent_at DESC LIMIT ?`).bind(limit);
-    return json((await stmt.all()).results);
+    const since = url.searchParams.get("since");
+    const until = url.searchParams.get("until");
+    const q = url.searchParams.get("q");
+    const limit = Math.min(Math.max(Number(url.searchParams.get("limit") ?? 50) || 50, 1), 1000);
+
+    const where: string[] = [];
+    const params: (string | number)[] = [];
+    if (groupId) {
+      where.push("group_id = ?");
+      params.push(groupId);
+    }
+    if (since) {
+      where.push("sent_at >= ?");
+      params.push(since);
+    }
+    if (until) {
+      where.push("sent_at <= ?");
+      params.push(until.length <= 10 ? `${until}T23:59:59.999Z` : until);
+    }
+    if (q) {
+      where.push("text LIKE ?");
+      params.push(`%${q}%`);
+    }
+    params.push(limit);
+
+    const rows = await env.DB.prepare(
+      `SELECT * FROM messages ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+       ORDER BY sent_at DESC LIMIT ?`
+    ).bind(...params).all();
+    return json(rows.results);
   }
 
   // グループ種別の変更（誤爆ガード層3: 種別変更はこの手動APIのみ）
@@ -341,8 +379,8 @@ async function handleAdmin(request: Request, env: Env, url: URL): Promise<Respon
     if (b.status && !["trial", "enrolled", "inactive"].includes(b.status)) {
       return json({ error: "status must be trial|enrolled|inactive" }, 400);
     }
-    if (b.monitor_mode && !["daily", "monthly", "no_progress", "skip"].includes(b.monitor_mode)) {
-      return json({ error: "monitor_mode must be daily|monthly|no_progress|skip" }, 400);
+    if (b.monitor_mode && !["daily", "monthly", "no_progress", "no_reply", "skip"].includes(b.monitor_mode)) {
+      return json({ error: "monitor_mode must be daily|monthly|no_progress|no_reply|skip" }, 400);
     }
 
     // 紐付け先グループの存在チェック（FK違反を先にわかりやすいエラーで返す）
@@ -364,16 +402,21 @@ async function handleAdmin(request: Request, env: Env, url: URL): Promise<Respon
       const ignored = (["name", "status", "teacher_name", "target_university", "trial_start_date"] as const)
         .filter((k) => b[k] != null);
 
+      // teacher_group_id は空文字で解除する（担当講師を外したあと、旧グループへ通知が残らないようにする）
+      const teacherGroupSent = Object.prototype.hasOwnProperty.call(b, "teacher_group_id")
+        ? (b.teacher_group_id ?? "")
+        : null;
+
       await env.DB.prepare(
         `UPDATE students SET
            business = ?,
            student_group_id = COALESCE(?, student_group_id),
-           teacher_group_id = COALESCE(?, teacher_group_id),
+           teacher_group_id = CASE WHEN ? IS NOT NULL THEN NULLIF(?, '') ELSE teacher_group_id END,
            notion_page_id = COALESCE(?, notion_page_id),
            monitor_mode = COALESCE(?, monitor_mode),
            updated_at = datetime('now')
          WHERE id = ?`
-      ).bind(b.business, b.student_group_id ?? null, b.teacher_group_id ?? null,
+      ).bind(b.business, b.student_group_id ?? null, teacherGroupSent, teacherGroupSent,
              b.notion_page_id ?? null, b.monitor_mode ?? null, existing.id).run();
 
       return json({
@@ -393,6 +436,16 @@ async function handleAdmin(request: Request, env: Env, url: URL): Promise<Respon
            b.teacher_name ?? null, b.trial_start_date ?? null, b.notion_page_id ?? null,
            b.target_university ?? null, b.monitor_mode ?? null).run();
     return json({ ok: true, id: r.meta.last_row_id, action: "inserted" });
+  }
+
+  if (request.method === "POST" && url.pathname === "/admin/students/delete") {
+    const b = (await request.json()) as { id?: number };
+    if (!b.id) return json({ error: "id required" }, 400);
+    const row = await env.DB.prepare(`SELECT id, name, student_group_id FROM students WHERE id = ?`)
+      .bind(b.id).first<{ id: number; name: string; student_group_id: string | null }>();
+    if (!row) return json({ error: "not found" }, 404);
+    await env.DB.prepare(`DELETE FROM students WHERE id = ?`).bind(b.id).run();
+    return json({ ok: true, deleted: row });
   }
 
   // 生徒に紐付いていない生徒グループの一覧（紐付け作業の起点）
@@ -482,6 +535,16 @@ async function handleAdmin(request: Request, env: Env, url: URL): Promise<Respon
     const weekly = url.searchParams.get("weekly") === "1";
     const result = await runAnalysis(env, { notify, weekly });
     return json(result);
+  }
+
+  if (request.method === "GET" && url.pathname === "/admin/send-log") {
+    const limit = Math.min(Number(url.searchParams.get("limit") ?? 50), 200);
+    const rows = await env.DB.prepare(
+      `SELECT id, target_group_id, target_group_type, kind, status, detail, created_at,
+              substr(text, 1, 80) AS text
+       FROM send_log ORDER BY id DESC LIMIT ?`
+    ).bind(limit).all();
+    return json(rows.results);
   }
 
   // アラート履歴

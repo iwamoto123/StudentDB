@@ -45,6 +45,13 @@ export interface SyncReport {
   ran_at: string;
   notion_students: number;
   updated: { name: string; changes: string[] }[];
+  /** 新しくD1に作った生徒。グループが引けたかどうかも返す */
+  created: { name: string; student_group: string | null; teacher_group: string | null }[];
+  /** グループ名から引けたので、NotionのLINEグループIDに書き戻した生徒 */
+  group_id_written: { name: string; group_id: string }[];
+  /** D1のstudent_group_idが空だったので、ここで紐付けた生徒 */
+  group_linked_in_d1: string[];
+  /** 生徒グループを特定できなかった生徒。グループIDを手で入れる必要がある */
   unmatched_in_notion: string[];
   d1_without_notion: string[];
   skipped_reason?: string;
@@ -128,7 +135,7 @@ function normalizeName(name: string): string {
 }
 
 /** 短期プログラムの指導中と継続確認待ち。2026-09に「体験中」から分離し、2026-10に継続確認中を足した */
-const PROGRAM_STATUSES = ["9月のプログラム実施中", "残り100日プログラム実施中", "継続確認中"];
+const PROGRAM_STATUSES = ["9月のプログラム実施中", "残り100日プログラム実施中", "11月模試対策プログラム実施中", "残り50日プログラム実施中", "継続確認中"];
 
 /** 在籍の段階。Notionのステータス1列から決める */
 function toStatus(statusName: string | null): NotionStudent["status"] {
@@ -188,6 +195,7 @@ function toNotionStudent(page: Json, teachers: Map<string, string>): NotionStude
 interface D1Student {
   id: number;
   name: string;
+  student_group_id: string | null;
   business: string;
   status: string;
   teacher_name: string | null;
@@ -196,9 +204,56 @@ interface D1Student {
   notion_page_id: string | null;
 }
 
+/** グループ名に名前がそのまま入っているものを1件だけ特定する。複数一致なら紐付けない */
+async function findGroupByName(
+  env: Env,
+  type: "student" | "teacher",
+  needle: string
+): Promise<string | null> {
+  if (needle.length < 2) return null;
+  const rows = (
+    await env.DB.prepare(
+      `SELECT group_id, name FROM groups WHERE type = ? AND active = 1 AND name IS NOT NULL`
+    )
+      .bind(type)
+      .all<{ group_id: string; name: string }>()
+  ).results;
+  const hits = rows.filter((g) => normalizeName(g.name).includes(needle));
+  return hits.length === 1 ? hits[0].group_id : null;
+}
+
+/**
+ * 担当講師の名前から講師グループを引く。
+ * 社員の名前はほとんどのグループ名に入っているので、照合から外さないと誤爆する。
+ */
+const STAFF_IN_GROUP_NAME = ["酒井駿介", "岩本武士", "末安えな"];
+async function findTeacherGroup(env: Env, teacherName: string | null): Promise<string | null> {
+  if (!teacherName) return null;
+  for (const raw of teacherName.split(/[・,、]/)) {
+    const t = normalizeName(raw).split("（")[0];
+    if (t.length < 3 || STAFF_IN_GROUP_NAME.includes(t)) continue;
+    const hit = await findGroupByName(env, "teacher", t);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+/** そのグループIDがgroupsに入っているか（FK違反で落とさないための確認） */
+async function groupExists(env: Env, groupId: string | null): Promise<boolean> {
+  if (!groupId) return false;
+  const row = await env.DB.prepare(`SELECT group_id FROM groups WHERE group_id = ?`)
+    .bind(groupId)
+    .first();
+  return !!row;
+}
+
 /**
  * Notionの生徒DB2つを読んで、D1のstudentsへ流し込む。
- * D1側に無い生徒は作らない（LINEグループの紐付けが要るので手作業のまま）。
+ * D1に無い在籍者はここで作る。グループはグループ名から引いて紐付け、
+ * NotionのLINEグループIDが空なら同じIDを書き戻す（毎日の監視に入っていない生徒でも、
+ * グループに公式LINEを招待した翌朝には紐付く）。引けなければ unmatched_in_notion に出す。
+ * （2026-10-23まで新規作成をしていなかったため、短期プログラムの生徒が
+ *  まとめて監視対象から漏れていた。）
  */
 export async function syncStudentsFromNotion(env: Env): Promise<SyncReport> {
   const ranAt = new Date().toISOString();
@@ -207,6 +262,9 @@ export async function syncStudentsFromNotion(env: Env): Promise<SyncReport> {
       ran_at: ranAt,
       notion_students: 0,
       updated: [],
+      created: [],
+      group_id_written: [],
+      group_linked_in_d1: [],
       unmatched_in_notion: [],
       d1_without_notion: [],
       skipped_reason: "NOTION_TOKEN が未設定です（wrangler secret put NOTION_TOKEN）",
@@ -231,7 +289,8 @@ export async function syncStudentsFromNotion(env: Env): Promise<SyncReport> {
 
   const d1 = (
     await env.DB.prepare(
-      `SELECT id, name, business, status, teacher_name, target_university, trial_start_date, notion_page_id
+      `SELECT id, name, student_group_id, business, status, teacher_name, target_university,
+              trial_start_date, notion_page_id
        FROM students`
     ).all<D1Student>()
   ).results;
@@ -239,6 +298,33 @@ export async function syncStudentsFromNotion(env: Env): Promise<SyncReport> {
   const updated: SyncReport["updated"] = [];
   const matchedPages = new Set<string>();
   const withoutNotion: string[] = [];
+  const groupWritten: SyncReport["group_id_written"] = [];
+  const groupLinked: string[] = [];
+  const unmatched: string[] = [];
+
+  /** Notionの値が生きていればそれを使い、無ければグループ名から引く */
+  const resolveGroup = async (s: NotionStudent): Promise<string | null> =>
+    (await groupExists(env, s.lineGroupId))
+      ? s.lineGroupId
+      : await findGroupByName(env, "student", normalizeName(s.name));
+
+  /** 引けたグループIDを、Notionが空のときだけ書き戻す */
+  const writeBackGroupId = async (s: NotionStudent, groupId: string | null) => {
+    if (!groupId || s.lineGroupId === groupId) return;
+    try {
+      await notionFetch(env, `/pages/${s.pageId}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          properties: {
+            LINEグループID: { rich_text: [{ type: "text", text: { content: groupId } }] },
+          },
+        }),
+      });
+      groupWritten.push({ name: s.name, group_id: groupId });
+    } catch (e) {
+      console.error(`LINEグループIDの書き戻しに失敗: ${s.name}`, e);
+    }
+  };
 
   for (const row of d1) {
     const src = row.notion_page_id
@@ -249,6 +335,20 @@ export async function syncStudentsFromNotion(env: Env): Promise<SyncReport> {
       continue;
     }
     matchedPages.add(src.pageId);
+
+    if (src.status !== "inactive") {
+      const group = await resolveGroup(src);
+      if (group && row.student_group_id !== group) {
+        await env.DB.prepare(
+          `UPDATE students SET student_group_id = ?, updated_at = datetime('now') WHERE id = ?`
+        )
+          .bind(group, row.id)
+          .run();
+        groupLinked.push(src.name);
+      }
+      await writeBackGroupId(src, group);
+      if (!group) unmatched.push(src.name);
+    }
 
     const changes: string[] = [];
     if (row.name !== src.name) changes.push(`名前 ${row.name}→${src.name}`);
@@ -283,15 +383,49 @@ export async function syncStudentsFromNotion(env: Env): Promise<SyncReport> {
     updated.push({ name: src.name, changes });
   }
 
-  // Notionにいて、D1に対応する行が無い在籍者（LINEグループの紐付けが必要）
-  const unmatched = Array.from(byPage.values())
-    .filter((s) => s.status !== "inactive" && !matchedPages.has(s.pageId))
-    .map((s) => s.name);
+  // Notionにいて、D1に対応する行が無い在籍者をここで作る
+  const created: SyncReport["created"] = [];
+  const seenNames = new Set(d1.map((r) => normalizeName(r.name)));
+  for (const s of byPage.values()) {
+    if (s.status === "inactive" || matchedPages.has(s.pageId)) continue;
+    const key = normalizeName(s.name);
+    if (seenNames.has(key)) continue; // 両DBに同じ生徒がいる場合は1行だけ作る
+    seenNames.add(key);
+
+    const studentGroup = await resolveGroup(s);
+    const teacherGroup = await findTeacherGroup(env, s.teacherName);
+
+    await env.DB.prepare(
+      `INSERT INTO students
+         (name, business, status, student_group_id, teacher_group_id, teacher_name,
+          target_university, trial_start_date, notion_page_id, notion_synced_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`
+    )
+      .bind(
+        s.name,
+        s.business,
+        s.status,
+        studentGroup,
+        teacherGroup,
+        s.teacherName,
+        s.targetUniversity,
+        s.trialStartDate,
+        s.pageId
+      )
+      .run();
+
+    created.push({ name: s.name, student_group: studentGroup, teacher_group: teacherGroup });
+    await writeBackGroupId(s, studentGroup);
+    if (!studentGroup) unmatched.push(s.name);
+  }
 
   return {
     ran_at: ranAt,
     notion_students: byPage.size,
     updated,
+    created,
+    group_id_written: groupWritten,
+    group_linked_in_d1: groupLinked,
     unmatched_in_notion: unmatched,
     d1_without_notion: withoutNotion,
   };
